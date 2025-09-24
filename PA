@@ -1,0 +1,1138 @@
+rm(list = ls()) 
+##################################################
+###下载GEO数据####
+options()$repos #翻墙
+options("repos" = c(CRAN="https://mirrors.tuna.tsinghua.edu.cn/CRAN/"))
+options()$BioC_mirror
+options(BioC_mirror="https://mirrors.ustc.edu.cn/bioc/")
+options("repos" = c(CRAN="https://mirrors.tuna.tsinghua.edu.cn/CRAN/"))
+options(timeout=200000)
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#   install.packages("BiocManager")
+# 
+# BiocManager::install("GEOquery")
+
+library(GEOquery)
+gset1 <- getGEO('GSE156931', destdir = "raw", #在此处下载数据集矩阵文件
+                AnnotGPL = F, ## 在此处不下载注释文件
+                getGPL = F) ## 在此处不下载平台文件
+gset2 <- getGEO('GSE60042', destdir = "raw", #在此处下载数据集矩阵文件
+                AnnotGPL = F, ## 在此处不下载注释文件
+                getGPL = F) ## 在此处不下载平台文件
+gset3 <- getGEO('GSE8514', destdir = "raw", #在此处下载数据集矩阵文件
+                AnnotGPL = F, ## 在此处不下载注释文件
+                getGPL = F) ## 在此处不下载平台文件
+#如果下载不下来，手动在官网中下载2个压缩文件，放入自己新建的文件夹“raw”
+
+###GSET1芯片平台整理####
+library(magrittr)
+library(limma)
+
+data1<-exprs(gset1[[1]]) ## 看看是不是空矩阵
+ID <- rownames(data1) %>% as.character() #转成字符型
+#data1 <- data1[,-c(6:10)]#删除不要的样本列
+
+
+pdata1 <- pData(gset1[[1]])
+colnames(pdata1)
+unique(pdata1$"source_name_ch1")
+
+## 分组文件  弄好分组后与GEO官网上核对一下
+group1 <- pData(gset1[[1]]) %>% 
+  dplyr::select(ID = "geo_accession", group0 = "source_name_ch1") %>% 
+  within({group = rep(x = NA, times = nrow(.)) # 定义分组
+  group[grep("APA",group0)] <- "APA"
+  group[grep("AAG",group0)] <- "AAG"
+  }) %>% 
+  # dplyr::select(1,3) %>% 
+  dplyr::filter(group == "APA" | group == "AAG") %>% #选择需要的样本
+  dplyr::arrange(group)
+dir.create("GSE156931")
+write.csv(group1, "GSE156931/GSE156931_group.csv", row.names = F)
+
+#如果在线无法读进来，可以下载下来，本地读取
+#group1<-data.table::fread("GSE46750_group.csv",data.table = F)
+#读入分组文件，能下载就不用自己读进来（直接在官网中将分组信息粘贴在txt中，再整理到excel中，保存为csv格式）
+
+
+
+## 探针名+基因名
+
+unique( pData(gset1[[1]])$"platform_id")#查看芯片平台
+GPL6883 <- getGEO("GPL6883", destdir = "raw", AnnotGPL = F) 
+gpl1 <- Table(GPL6883)
+colnames(gpl1)
+
+gpl1 <- gpl1 %>% dplyr::select("ID","Symbol") %>% 
+  dplyr::filter(!grepl("///", .$"Symbol")) %>% 
+  dplyr::mutate(ID = as.character(ID)) %>% 
+  dplyr::rename(GENE_SYMBOL = "Symbol")
+
+# gpl1 <- data.table::fread("GSE46750/GPL10558.csv", data.table = F)
+#自己读入芯片平台，能下载就不用自己读进来；"GSE46750/GPL10558.csv"是从官网上下载下来的平台数据只有基因和ID
+
+data1 <- data1[,group1$ID] %>% 
+  apply(2, as.numeric) %>% 
+  data.frame() %>% 
+  cbind(ID=ID, .) %>% 
+  dplyr::left_join(., gpl1, by = "ID") %>% 
+  aggregate(x = ., by = .$GENE_SYMBOL %>% list(), FUN = mean) %>% 
+  tibble::column_to_rownames("Group.1") %>% 
+  dplyr::select(-c("ID","GENE_SYMBOL")) %>% 
+  .[-1,]
+write.csv(data1,"GSE156931/GSE156931_Matrix_Output.csv", row.names = T)
+
+# 判断需不需要log2+1，并执行 ####
+
+
+exprSet <- data1
+range(exprSet) ## 查看最大最小值
+
+#exprSet <- exprSet + abs(apply(exprSet,1,min))#负值处理
+exprSet <- as.data.frame(exprSet)
+ex <- exprSet
+qx <- as.numeric(quantile(ex, c(0., 0.25, 0.5, 0.75, 0.99, 1.0), na.rm=T))
+LogC <- (qx[5] > 100) ||
+  (qx[6]-qx[1] > 50 && qx[2] > 0) ||
+  (qx[2] > 0 && qx[2] < 1 && qx[4] > 1 && qx[4] < 2)
+## 如果LogC=T,就进行循环，如果存在小于0的数，就用非数填入
+if (LogC) {
+  for(i in 1:ncol(ex)){
+    ex[which(ex[,i] <= 0),i] <- NaN
+  }
+  exprSet <- log2(ex + 1) ## 将ex进行log2+1转化
+  print("log2 transform finished")
+}else{
+  print("log2 transform not needed")
+}
+data1 <- exprSet
+range(data1)
+
+### 标准化----（包含去批次）
+boxplot(data1, outline = F, las = 2)
+data1_norm <- normalizeBetweenArrays(data1)
+boxplot(data1_norm, outline = F, las = 2)
+write.csv(data1_norm, "GSE156931/GSE156931_Matrix_norm.csv", row.names = T)
+#这里就是处理好的一个数据集矩阵
+
+
+# data1_norm<-data.table::fread("GSE106191_Matrix_Output.csv",data.table = F)读矩阵，能下载就不用跑
+# rownames(data1_norm) <- data1_norm[,1] ## 第一列存入行名
+# data1_norm <- data1_norm[,-1] ## 删除第一列
+
+
+###GSET2芯片平台整理######
+data2<-exprs(gset2[[1]])
+ID <- rownames(data2) %>% as.character()
+source_name_ch1 <- rownames(data2) %>% as.character()
+pdata2 <- pData(gset2[[1]])
+colnames(pdata2)
+unique(pdata2$"source_name_ch1")
+
+## 分组文件
+group2 <- pData(gset2[[1]]) %>%
+  dplyr::select(ID="geo_accession", group0="source_name_ch1") #%>%
+#   within({group= rep(x = NA, times = nrow(.))
+#   group[grep("adrenal gland tissue adjacent to APA", group0)] <- "AAG"
+#   group[grep("aldesterone-producing adenoma (APA)", group0)] <- "APA"
+#   }) %>%
+#   dplyr::select(1,3) %>%
+#   dplyr::filter(group == "APA" | group == "AAG") %>%
+#   dplyr::arrange(group)
+# 本地读取(因为上述代码中group[grep("aldesterone-producing adenoma (APA)", group0)] <- "APA"无法实现)
+write.csv(group2,'GSE60042/GSE60042_group.csv')
+group2 <- data.table::fread('GSE60042/GSE60042_group.csv')
+
+# dir.create("GSE60042")
+# write.csv(group2,"GSE60042/GSE60042_group.csv", row.names = F)已提前将整理好的分组数据放入文件夹中读取进来了，所以此不需要再保存
+
+unique(pdata2$"platform_id")
+GPL14550 <- getGEO("GPL14550", destdir = "raw", AnnotGPL = F) 
+gpl2 <- Table(GPL14550)
+colnames(gpl2)
+
+#gpl2 <- data.table::fread("GPL16043-14507.csv", data.table = F)下不下来就读
+
+
+gpl2 <- gpl2 %>% dplyr::select("ID","GENE_SYMBOL") %>% 
+  dplyr::filter(!grepl("///", .$"GENE_SYMBOL")) %>% 
+  dplyr::filter(!grepl("---", .$"GENE_SYMBOL")) %>% 
+  dplyr::mutate(ID = as.character(ID)) %>% 
+  dplyr::rename(GENE_SYMBOL = "GENE_SYMBOL")
+
+data2 <- data2[,group2$ID] %>% 
+  apply(2, as.numeric) %>% 
+  data.frame() %>% 
+  cbind(ID=ID, .) %>% 
+  dplyr::left_join(., gpl2, by = "ID") %>% 
+  aggregate(x = ., by = .$GENE_SYMBOL %>% list(), FUN = mean) %>% 
+  tibble::column_to_rownames("Group.1") %>% 
+  dplyr::select(-c("ID","GENE_SYMBOL")) %>% 
+  .[-1,]
+
+write.csv(data2,"GSE60042/GSE60042_Matrix_Output.csv", row.names = T)
+
+# 判断需不需要log2+1，并执行 ####
+exprSet <- data2
+range(exprSet) ## 查看最大最小值
+exprSet = as.data.frame(exprSet)
+ex <- exprSet
+qx <- as.numeric(quantile(ex, c(0., 0.25, 0.5, 0.75, 0.99, 1.0), na.rm=T))
+LogC <- (qx[5] > 100) ||
+  (qx[6]-qx[1] > 50 && qx[2] > 0) ||
+  (qx[2] > 0 && qx[2] < 1 && qx[4] > 1 && qx[4] < 2)
+## 如果LogC=T,就进行循环，如果存在小于0的数，就用非数填入
+if (LogC) {
+  for(i in 1:ncol(ex)){
+    ex[which(ex[,i] <= 0),i] <- NaN
+  }
+  exprSet <- log2(ex+1) ## 将ex进行log2+1转化
+  print("log2 transform finished")
+}else{
+  print("log2 transform not needed")
+}
+data2 <- exprSet
+range(data2)
+
+### 标准化----
+boxplot(data2, outline = F, las = 2)
+data2_norm <- normalizeBetweenArrays(data2)
+boxplot(data2_norm, outline = F, las = 2)
+write.csv(data2_norm,"GSE60042/GSE60042_Matrix_norm.csv", row.names = T)
+
+###GSET3芯片平台整理######
+data3<-exprs(gset3[[1]])
+ID <- rownames(data3) %>% as.character()
+source_name_ch1 <- rownames(data3) %>% as.character()
+pdata3 <- pData(gset3[[1]])
+colnames(pdata3)
+unique(pdata3$"source_name_ch1")
+
+## 分组文件
+group3 <- pData(gset3[[1]]) %>%
+  dplyr::select(ID="geo_accession", group0="source_name_ch1") %>%
+  within({group= rep(x = NA, times = nrow(.))
+  group[grep("Normal Adrenal Gland", group0)] <- "AAG"
+  group[grep("Aldosterone-producing adenoma", group0)] <- "APA"
+  }) %>%
+  # dplyr::select(1,3) %>%
+  dplyr::filter(group == "APA" | group == "AAG") %>%
+  dplyr::arrange(group)
+
+group2 <- data.table::fread('GSE60042/GSE60042_group.csv')
+
+
+write.csv(group3,"GSE8514/GSE8514_group.csv", row.names = F)#已提前将整理好的分组数据放入文件夹中读取进来了，所以此不需要再保存
+
+unique(pdata3$"platform_id")
+GPL570 <- getGEO("GPL570", destdir = "raw", AnnotGPL = F) 
+gpl3 <- Table(GPL570)
+colnames(gpl3)
+
+gpl3 <- gpl3 %>% dplyr::select("ID","Gene Symbol") %>% 
+  dplyr::filter(!grepl("///", .$"Gene Symbol")) %>% 
+  dplyr::filter(!grepl("---", .$"Gene Symbol")) %>% 
+  dplyr::mutate(ID = as.character(ID)) %>% 
+  dplyr::rename(GENE_SYMBOL = "Gene Symbol")
+
+data3 <- data3[,group3$ID] %>% 
+  apply(2, as.numeric) %>% 
+  data.frame() %>% 
+  cbind(ID=ID, .) %>% 
+  dplyr::left_join(., gpl3, by = "ID") %>% 
+  aggregate(x = ., by = .$GENE_SYMBOL %>% list(), FUN = mean) %>% 
+  tibble::column_to_rownames("Group.1") %>% 
+  dplyr::select(-c("ID","GENE_SYMBOL")) %>% 
+  .[-1,]
+
+write.csv(data3,"GSE8514/GSE8514_Matrix_Output.csv", row.names = T)
+
+# 判断需不需要log2+1，并执行 ####
+exprSet <- data3
+range(exprSet) ## 查看最大最小值
+exprSet = as.data.frame(exprSet)
+ex <- exprSet
+qx <- as.numeric(quantile(ex, c(0., 0.25, 0.5, 0.75, 0.99, 1.0), na.rm=T))
+LogC <- (qx[5] > 100) ||
+  (qx[6]-qx[1] > 50 && qx[2] > 0) ||
+  (qx[2] > 0 && qx[2] < 1 && qx[4] > 1 && qx[4] < 2)
+## 如果LogC=T,就进行循环，如果存在小于0的数，就用非数填入
+if (LogC) {
+  for(i in 1:ncol(ex)){
+    ex[which(ex[,i] <= 0),i] <- NaN
+  }
+  exprSet <- log2(ex+1) ## 将ex进行log2+1转化
+  print("log2 transform finished")
+}else{
+  print("log2 transform not needed")
+}
+data3 <- exprSet
+range(data3)
+
+### 标准化----
+boxplot(data3, outline = F, las = 2)
+data3_norm <- normalizeBetweenArrays(data3)
+boxplot(data3_norm, outline = F, las = 2)
+write.csv(data3_norm,"GSE8514/GSE8514_Matrix_norm.csv", row.names = T)
+
+
+
+### 合并----
+#GSET1分组信息
+length(group1$group)
+length(which(group1$group %in% "APA"))
+length(which(group1$group %in% "AAG")) 
+
+
+#GSET2分组信息
+length(group2$group)
+length(which(group2$group %in% "APA"))
+length(which(group2$group %in% "AAG")) 
+
+#GSET3分组信息
+length(group3$group)
+length(which(group3$group %in% "APA"))
+length(which(group3$group %in% "AAG")) 
+
+
+#寻找3个数据集中都有的基因
+
+# 对每一对部分使用intersect函数
+intersection1 <- intersect(rownames(data1_norm), rownames(data2_norm))
+intersection2 <- intersect(rownames(data2_norm), rownames(data3_norm))
+intersection3 <- intersect(rownames(data1_norm), rownames(data3_norm))
+
+# 合并三个结果
+final_intersection <- intersect(intersection1, intersection2)
+final_intersection <- intersect(final_intersection, intersection3)
+aa <- final_intersection
+
+#保留数据集中共同基因对应的数据部分
+data1<-data1_norm[aa,]
+data2<-data2_norm[aa,]
+data3<-data3_norm[aa,]
+count_matrix <- cbind(data1,data2,data3)
+count_matrix<-na.omit(count_matrix)
+
+###绘制矫正前的boxplot图######
+A <- "GSE156931"
+B <- "GSE60042"
+C <- "GSE8514"
+gs <- factor( c(rep(A, length(group1$group)),
+                rep(B, length(group2$group)),
+                rep(C, length(group3$group)),
+                levels= c(A,B,C)))
+groups <- make.names(c(A,B,C))
+palette(c("#b2b9f5","#83fcb4","#1650c2"))
+
+pdf <- pdf("Boxplot_Before.pdf", width = 12, height = 8)
+par(mar=c(4,7,2,2))
+boxplot(count_matrix, boxwex = 0.6, notch = T, horizontal = F, 
+        outline=F, las=2, col=gs, border = gs)
+legend("top", groups, fill = palette(), bty ="n")
+dev.off()
+
+###绘制矫正后的boxplot图######
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#   install.packages("BiocManager")
+# 
+# BiocManager::install("genefilter")
+# 
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#   install.packages("BiocManager")
+# 
+# BiocManager::install("BiocParallel")
+# 
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#   install.packages("BiocManager")
+# 
+# BiocManager::install("edgeR")
+
+library(sva)
+library(tidyverse)
+library(limma)
+library(locfit)
+# "1"代表 data1,"2"代表 data2,
+batch <- c(rep("1", length(group1$group)),
+           rep("2", length(group2$group)),
+           rep("3", length(group3$group)))
+
+#去除批次效应  2个数据集合并好后基因数量变少了，需要重新去批次和标准化（满足正态分布）
+adjusted_counts <- ComBat(count_matrix, batch=batch) 
+#标准化
+adjusted_counts <- normalizeBetweenArrays(adjusted_counts)
+
+pdf("Boxplot_after.pdf",width = 12,height =8)
+par(mar=c(4,7,2,2))
+boxplot(adjusted_counts, boxwex=0.6, notch=T, horizontal=F,
+        outline=FALSE, las=2, col=gs,border = gs)
+legend("topright", groups, fill=palette(), bty="n")
+dev.off()
+
+###制作合并数据集的分组信息######
+adjusted_group <- rbind(group1, group2,group3)
+adjusted_group_sort <- adjusted_group[order(adjusted_group$group, decreasing = F),] 
+length(which(adjusted_group_sort$group %in% "AAG")) 
+length(which(adjusted_group_sort$group %in% "APA")) 
+#保存合并数据集的分组信息
+write.csv(adjusted_group_sort,"Combined_Datasets_Group.csv",row.names = F)
+write.csv(adjusted_counts, "Combined_Datasets_Matrix.csv")
+
+###绘制矫正前的PCA图######
+library(FactoMineR)
+library(factoextra)
+
+count_matrix<-as.matrix(t(count_matrix))
+cla <-c(rep(A, length(group1$group)),
+        rep(B, length(group2$group)),
+        rep(C, length(group3$group)))
+iris.pca <- PCA(count_matrix,graph = F)
+
+pdf("PCA_Before.pdf",width = 6,height = 4.5)
+ind.p<-fviz_pca_ind(iris.pca,geom.ind = "point", col.ind = cla, 
+                    palette = c("#b2b9f5","#83fcb4","#1650c2"),
+                    addEllipses = TRUE, 
+                    legend.title = "groups" )
+ggpubr::ggpar(ind.p,title = "")
+dev.off()
+
+###绘制矫正后的PCA图######
+adjusted_counts<-as.matrix(t(adjusted_counts))
+cla <-c(rep(A, length(group1$group)),
+        rep(B, length(group2$group)),
+        rep(C, length(group3$group)))
+iris.pca <- PCA(adjusted_counts,graph =F)
+
+pdf("PCA_After.pdf",width = 6,height = 4.5)
+ind.p<-fviz_pca_ind(iris.pca,geom.ind = "point", col.ind = cla,
+                    palette = c("#b2b9f5","#83fcb4","#1650c2"),
+                    addEllipses = TRUE, 
+                    legend.title = "groups" )
+ggpubr::ggpar(ind.p,title = "")
+dev.off()
+
+###DEGs
+rm(list=ls()) 
+library("limma")
+library('dplyr')
+
+# 准备工作 --------------------------------------------------------------------
+
+expname <- "Combined_Datasets_Matrix_3个数据集.csv" ## 输入文件名，更改
+groupname <- "Combined_Datasets_Group_3个数据集 - 副本.csv" ## 分组文件名，更改
+outputname <- "DEGs.csv" ## 输出文件名，更改
+groupnameA <- "AAG" ## 正常组名
+groupnameB <- "APA" ## 疾病组名
+
+# 数据处理 --------------------------------------------------------------------
+
+GSE_mat <- data.table::fread(expname,data.table=F) %>% 
+  tibble::column_to_rownames("V1")## 读入，第一列设置为行名
+
+sampleinfo <- data.table::fread(groupname,data.table=F) ## 读入
+sampleinfo<-filter(sampleinfo, sampleinfo$group != "")#过滤掉空白的分组，如果没有空白，可以不跑这句
+sampleinfo <- sampleinfo[order(sampleinfo$group),]#排序，也可以不读
+GSE_mat <- GSE_mat[,sampleinfo$ID]
+
+raw_count <- GSE_mat
+df <- sampleinfo
+group <- sampleinfo[,2]
+group <- factor(group) ## 因子化，并强制排序
+head(group)
+# 实验设计矩阵 ------------------------------------------------------------------
+
+design <- model.matrix(~ 0 + group)
+rownames(design) <- df$ID ## 行名用df的ID填入
+colnames(design) <- levels(group) ## 列名用group的group填入
+head(design) ## 看design的前六行
+
+# 差异分析 --------------------------------------------------------------------
+
+## 线性建模
+fit <- lmFit(raw_count,design) ##raw_count,design样本顺序要对应
+cont.matrix <- makeContrasts(contrasts = c("APA-AAG"), ## 需疾病组在前，（疾病/正常）
+                             levels = design)
+fit2 <- contrasts.fit(fit, cont.matrix)
+## 经验贝叶斯调整（减少随机波动引起结果错误的概率）
+fit2 <- eBayes(fit2) 
+plotSA(fit2)
+## 筛选差异基因
+dif <- topTable(fit2, coef = 1, n = Inf)
+dif <- na.omit(dif)
+dif$gene_symbol <- row.names(dif)
+head(dif)
+dif.up <- dif %>%
+  filter(logFC > 0.5 & adj.P.Val < 0.05)#如果adj.P.Val不好，可以用P.Val来筛选
+dif.down <- dif %>%
+  filter(logFC < (-0.5) & adj.P.Val < 0.05)#如果adj.P.Val不好，可以用P.Val来筛选
+dif <- dif %>% mutate(group = case_when(
+  gene_symbol %in% dif.up$gene_symbol ~ "up",
+  gene_symbol %in% dif.down$gene_symbol ~ "down",
+  TRUE ~ "no"))
+DEG <- dif
+write.csv(DEG, outputname)
+
+rm(list=ls())
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#    install.packages("BiocManager")
+# BiocManager::install(c("GO.db", "preprocessCore", "impute", "limma"))
+
+# install.packages(c("matrixStats", "Hmisc", "foreach", "doParallel", "fastcluster", "dynamicTreeCut", "survival"))
+# install.packages("WGCNA")
+
+
+# library(limma)
+# library(openxlsx)
+library(WGCNA)
+library(data.table)
+library(dplyr)
+
+
+# 上传数据 + 数据处理 -------------------------------------------------------------
+
+dat_group <- fread('input/Combined_Datasets_Group_3个数据集.csv') # 分组信息
+rt <- fread("input/Combined_Datasets_Matrix_3个数据集.csv",header = T) #标准化后的文件
+
+# 文献中提取了前25%的基因
+dat <- rt %>% tibble::column_to_rownames("V1") %>% 
+  dplyr::mutate("sd" = apply(., 1, sd)) %>%  #添加sd列，为了找出区分两组的差异基因
+  arrange(-sd) %>% 
+  head(., round(nrow(.) / 4)) %>%    # 注意：这里取了sd排序前四分之一，和文献保持一致
+  dplyr::select(-sd) %>% 
+  t %>% .[dat_group$ID, ]
+
+group <- table(dat_group$group)
+conNum <- group[1]                   # 正常组样品数目
+treatNum <- group[2]                 # 肿瘤组样品数目
+
+## 数据质控，检查缺失值
+gsg <- goodSamplesGenes(dat, verbose = 3)
+if (!gsg$allOK){
+  # Optionally, print the gene and sample names that were removed:
+  if (sum(!gsg$goodGenes)>0)
+    printFlush(paste("Removing genes:", paste(names(dat)[!gsg$goodGenes], collapse = ", ")))
+  if (sum(!gsg$goodSamples)>0)
+    printFlush(paste("Removing samples:", paste(rownames(dat)[!gsg$goodSamples], collapse = ", ")))
+  # Remove the offending genes and samples from the data:
+  dat = dat[gsg$goodSamples, gsg$goodGenes]
+}
+#运行完之后若没有出现东西，则数据可以，不缺失
+
+# 6A.sample_cluster.pdf ---------------------------------------------------
+
+## 样品聚类
+sampleTree <- hclust(dist(dat), method = "average")
+pdf(file = "A.sample_cluster.pdf", width = 12, height = 9)
+par(cex = 0.6, mar = c(0,4,2,0))
+plot(sampleTree, main = "Sample clustering to detect outliers", 
+     sub = "", xlab = "", cex.lab = 1.5, cex.axis = 1.5, cex.main = 2)
+abline(h = 20000, col = "red")       # 剪切线，可调整
+dev.off()
+
+## 删除剪切线以下的样品
+clust <- cutreeStatic(sampleTree, cutHeight = 20000, minSize = 10)
+table(clust)
+keepSamples <- (clust==1)
+dat <- dat[keepSamples, ]
+dim(dat)#查看数据的维度：样本及基因数量
+
+## 准备数据
+traitData <- data.frame(Normal = c(rep(1, conNum), rep(0, treatNum)),
+                        Tumor = c(rep(0, conNum), rep(1, treatNum))) #转换成0,1矩阵
+
+row.names(traitData) <- rownames(dat)
+fpkmSamples <- rownames(dat)
+traitSamples <- rownames(traitData)
+sameSample <- intersect(fpkmSamples, traitSamples)  #为了样本的统一
+dat <- dat[sameSample, ]
+datTraits=traitData[sameSample, ]
+
+
+# 6B.scale_independence.pdf -----------------------------------------------
+
+## power值散点图
+# enableWGCNAThreads()    # 多线程工作
+powers <- c(1:20)       # 幂指数范围1:20
+sft <- pickSoftThreshold(dat, powerVector = powers, verbose = 5)
+save(sft, file = "sft.Rdata")   #这2行数据需跑
+load(file = "sft.Rdata")
+pdf(file = "B.scale_independence.pdf", width = 9, height = 5)
+par(mfrow = c(1, 2))
+cex1 <- 0.85
+
+## 拟合指数与power值散点图
+plot(sft$fitIndices[, 1], -sign(sft$fitIndices[, 3]) * sft$fitIndices[, 2],
+     xlab = "Soft Threshold (power)",
+     ylab = "Scale Free Topology Model Fit,signed R^2", type = "n",
+     main = paste("Scale independence"));
+text(sft$fitIndices[, 1], -sign(sft$fitIndices[, 3]) * sft$fitIndices[, 2],
+     labels = powers, cex = cex1, col = "red")
+abline(h = 0.85, col = "red")             # 可以修改
+## 平均连通性与power值散点图
+plot(sft$fitIndices[, 1], sft$fitIndices[, 5],
+     xlab = "Soft Threshold (power)",
+     ylab = "Mean Connectivity", type = "n",
+     main = paste("Mean connectivity"))
+text(sft$fitIndices[, 1], sft$fitIndices[, 5], labels = powers, cex = cex1, col = "red")
+dev.off()
+
+## 邻接矩阵转换
+sft                          # 查看最佳power值
+softPower <- 4              # 最佳power值，这里和文献对齐
+adjacency <- adjacency(dat, power = softPower)
+
+## TOM矩阵 时间长
+TOM <- TOMsimilarity(adjacency)
+dissTOM <- 1-TOM  #得到基因与其的距离
+
+## 基因聚类
+geneTree <- hclust(as.dist(dissTOM), method = "average");
+pdf(file = "4_gene_clustering.pdf", width = 12, height = 9)
+plot(geneTree, xlab = "", sub = "", main = "Gene clustering on TOM-based dissimilarity",
+     labels = FALSE, hang = 0.04)
+dev.off()
+
+
+# 6D.Dynamic_Tree.pdf -----------------------------------------------------
+
+## 动态剪切模块识别
+# minModuleSize <- 7      # 模块基因数目，这里需要修改，暂和文献对齐？
+dynamicMods <- cutreeDynamic(dendro = geneTree, distM = dissTOM,
+                             deepSplit = 2, pamRespectsDendro = FALSE,
+                             minClusterSize = 50)#每个模块中至少包含多少基因
+table(dynamicMods)
+dynamicColors <- labels2colors(dynamicMods)
+table(dynamicColors)
+pdf(file = "6D.Dynamic_Tree.pdf", width = 8, height = 6)
+plotDendroAndColors(geneTree, dynamicColors, "Dynamic Tree Cut",
+                    dendroLabels = FALSE, 
+                    hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05,
+                    main = "Gene dendrogram and module colors")
+dev.off()
+
+
+# 6C.Heatmap plots of the correlations.pdf --------------------------------
+set.seed(2024)
+select <- sample(nrow(dat), size = 15)
+selectTOM <- dissTOM[select, select]
+selectTree <- hclust(as.dist(selectTOM), method = "average")
+selectColors <- dynamicColors[select];
+plotDiss <- selectTOM^softPower;
+diag(plotDiss) <- NA
+
+pdf(file = "6C.Heatmap plots of the correlations.pdf", width = 8, height = 6)
+TOMplot(plotDiss,
+        selectTree,
+        selectColors,
+        main = "Network heatmap plot, selected genes")
+dev.off()
+
+
+###相似模块合并
+merge <- mergeCloseModules(dat, dynamicColors, cutHeight = 0.5, verbose = 3)
+mergedColors <- merge$colors
+mergedMEs <- merge$newMEs
+pdf(file = "7_merged_dynamic.pdf", width = 9, height = 6)
+plotDendroAndColors(geneTree, mergedColors,"Dynamic Tree Cut",
+                    dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05,
+                    main = "Gene dendrogram and module colors")
+dev.off()
+moduleColors <- mergedColors
+table(moduleColors)
+colorOrder <- c("grey", standardColors(50))
+moduleLabels <- match(moduleColors, colorOrder)-1
+MEs <- mergedMEs
+
+# 6E.Module_trait.pdf -----------------------------------------------------
+
+## 模块与性状数据热图
+nGenes <- ncol(dat)
+nSamples <- nrow(dat)
+moduleTraitCor <- cor(MEs, datTraits, use = "p")
+moduleTraitPvalue <- corPvalueStudent(moduleTraitCor, nSamples)
+pdf(file = "6E.Module_trait.pdf", width = 5.5, height = 5.5)
+textMatrix <- paste(signif(moduleTraitCor, 2), "\n(", 
+                    signif(moduleTraitPvalue, 1), ")", sep = "")
+dim(textMatrix) <- dim(moduleTraitCor)
+par(mar = c(5, 10, 3, 3))
+labeledHeatmap(Matrix = moduleTraitCor,
+               xLabels = names(datTraits),
+               yLabels = names(MEs),
+               ySymbols = names(MEs),
+               colorLabels = FALSE,
+               colors = blueWhiteRed(50),
+               textMatrix = textMatrix,
+               setStdMargins = FALSE,
+               cex.text = 0.5,
+               zlim = c(-1,1),
+               main = paste("Module-trait relationships"))
+dev.off()
+
+modNames <- substring(names(MEs), 3)
+
+### 计算模块与基因的相关性矩阵 
+## Module Membership: 模块内基因表达与模块特征值的相关性
+geneModuleMembership <- as.data.frame(cor(dat, MEs, use = "p"))
+MMPvalue <- as.data.frame(corPvalueStudent(as.matrix(geneModuleMembership), nSamples))
+names(geneModuleMembership) <- paste0("MM", modNames)
+names(MMPvalue) <- paste0("p.MM", modNames)
+
+###  计算性状与基因的相关性矩阵 
+## Gene significance，GS：比较样本某个基因与对应表型的相关性
+## 连续型性状
+# trait <- datTraits$groupNo  
+## 非连续型性状，需转为0-1矩阵, 已存于design中
+trait <- as.data.frame(datTraits[,"Tumor"])
+
+geneTraitSignificance <- as.data.frame(cor(dat,trait,use = "p"))
+GSPvalue <- as.data.frame(corPvalueStudent(as.matrix(geneTraitSignificance),nSamples))
+names(geneTraitSignificance) <- paste0("GS")
+names(GSPvalue) <- paste0("GS")
+
+### 可视化基因与模块、表型的相关性.
+#selectModule<-c("blue","green","purple","grey")  ##可以选择自己想要的模块
+selectModule <- c("turquoise","blue")  ## 全部模块批量作图
+gene <- colnames(dat)
+pdf("6F.Scatterplot.pdf")
+par(mfrow=c(1, 1)) #批量作图开始
+for(module in selectModule){
+  column <- match(module,modNames) #modNames是选择的模块，selectModule 是全部的模块
+  print(module)
+  moduleGenes <- moduleColors==module
+  modgene <- gene[moduleGenes]
+  modgene<-as.data.frame(modgene)
+  write.csv(modgene,paste0(module,"_gene.csv"))
+  verboseScatterplot(abs(geneModuleMembership[moduleGenes, column]),
+                     abs(geneTraitSignificance[moduleGenes, 1]),
+                     xlab = paste("Module Membership in", module, "module"),
+                     ylab = "Gene significance for trait",
+                     main = paste("Module membership vs. gene significance\n"),
+                     cex.main = 1.2, cex.lab = 1.2, cex.axis = 1.2, col = module)
+  abline(h = 0.5, col = "red", lwd = 2) # 水平线
+  abline(v = 0.6, col = "red", lwd = 2) # 垂直线
+}
+dev.off()
+
+rm(list = ls())
+
+library(dplyr)
+# library(BiocManager)
+# BiocManager::install("ConsensusClusterPlus")
+library(ConsensusClusterPlus)
+library(data.table)
+
+# 上传数据 --------------------------------------------------------------------
+dat <- read.csv('input/Combined_Datasets_Matrix_3个数据集.csv',header = T)
+dat_group <- read.csv("input/Combined_Datasets_Group_3个数据集.csv", header = T)
+gene <- openxlsx::read.xlsx('input/PA_DEGs与WGCNA与19 PCD基因交集情况（91个基因）.xlsx')
+# 选取233 个 ALS 样品, 7 个 DECuRG 的表达谱
+dat <- dat %>% tibble::column_to_rownames("X") %>% 
+  dplyr::select(dat_group$ID[dat_group$group %in% "APA"]) %>% 
+  .[gene[, 1], ]
+# dat <- na.omit(dat)
+# 一致性聚类 -------------------------------------------------------------------
+## png图片
+### 图4- A B C
+cluster <- ConsensusClusterPlus(d = dat %>% as.matrix(), # 矩阵，列是样本，行是特征变量
+                                maxK = 5, # 聚类结果中分类的最大的K值，必须是整数
+                                reps = 100,  # 重复抽样的数目
+                                pItem = 0.9, # 样品的抽样比例，如 pItem=0.8 表示选择80%的样本进行重复抽样
+                                pFeature = 1, # Feature的抽样比例
+                                # 聚类算法：hc：层次聚类；pam：PAM(Partioning Around Medoids)算法，km：K-Means算法
+                                clusterAlg = 'pam', 
+                                title = 'consensus_cluster_pdf',
+                                innerLinkage = 'average', finalLinkage = 'average',
+                                # 计算距离的方法:pearson,spearman,euclidean,binary,maximum,canberra,minkowski
+                                distance = 'canberra', 
+                                plot = "pdf", writeTable = T, seed = 500,
+                                verbose = T, # 是否输出信息在控制台
+                                # 如何处理缺失：everything：不做处理
+                                corUse = 'everything')
+
+### 图4- D
+icl <- calcICL(cluster, title = "cluster-consensus_pdf", plot = "pdf", writeTable = TRUE)
+
+# GSVA
+rm(list = ls())
+
+
+# 加载所需R包
+library(GSVA)
+library(limma)
+library(GSEABase)
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+
+dat <- read.csv('input/PA_DEGs与WGCNA与19 PCD 交集91个基因表达矩阵.csv',row.names = 1)
+group <- read.csv('input/Combined_Datasets_Group_3个数据集.csv')
+group <- group %>% arrange(group)
+dat <- dat[,group$ID]
+
+# kegg --------------------------------------------------------------------
+
+# 注意：这里的gmt要替换，结果才准确
+geneSet <- getGmt("msigdb/c2.cp.kegg.v2023.1.Hs.symbols.gmt", geneIdType=SymbolIdentifier())
+
+ssgseaScore <- gsva(dat %>% as.matrix(), 
+                    geneSet, 
+                    method = 'gsva', 
+                    # 如果是测序count的原始整数在使用gsva时需要设置kcdf="Possion"
+                    # 如果是取过log的RPKM,TPM等结果可以使用默认的值"Gaussian"
+                    kcdf = 'Gaussian') %>% as.data.frame()
+
+write.table(ssgseaScore, file = "gsva_output_kegg.txt", sep = "\t", quote = F, col.names = T)
+
+## 差异筛选
+design <- model.matrix(~group$group)
+colnames(design) <- unique(group$group)
+rownames(design) <- colnames(ssgseaScore)
+fit <- lmFit(ssgseaScore, design)
+fit <- eBayes(fit, trend=FALSE)
+output <- topTable(fit, coef = 2, n = Inf)  %>% filter(abs(t) > 2) %>% arrange(-t)
+output <- output[c(1:10,(nrow(output) - 9):nrow(output)),]
+
+output$Term <- factor(rownames(output), levels = rev(unique(rownames(output))))
+output$Group <- ifelse(output$t > 0, "Up", "Down")
+
+p <- ggplot(data = output, mapping = aes(x = t, y = Term, color = Group, fill = Group)) + 
+  geom_bar(stat = "identity") + 
+  scale_color_manual(values = c("#2F6AC9", "#D33B25")) + 
+  scale_fill_manual(values = c("#2F6AC9", "#D33B25")) + 
+  theme_classic() + 
+  xlab("t value of GSVA score, APA VS AAG")
+
+ggsave(p, file = "5E.kegg_barplot.pdf", width = 8, height = 5)
+
+
+# go ----------------------------------------------------------------------
+
+# 注意：这里的gmt要替换，结果才准确
+geneSet <- getGmt("msigdb/c5.go.v2023.1.Hs.symbols.gmt", geneIdType=SymbolIdentifier())
+
+ssgseaScore <- gsva(dat %>% as.matrix(), 
+                    geneSet, 
+                    method='gsva', 
+                    kcdf='Gaussian', 
+                    abs.ranking=TRUE) %>% as.data.frame()
+
+write.table(ssgseaScore, file = "gsva_output_go.txt", sep = "\t", quote = F, col.names = T)
+
+## 差异筛选
+design <- model.matrix(~group$group)
+colnames(design) <- unique(group$group)
+rownames(design) <- colnames(ssgseaScore)
+fit <- lmFit(ssgseaScore, design)
+fit <- eBayes(fit, trend=FALSE)
+output <- topTable(fit, coef = 2, n = Inf) %>% 
+  filter(abs(t) > 2) %>% arrange(-t) 
+
+output <- output[c(1:10,(nrow(output) - 9):nrow(output)),]
+output$Term <- factor(rownames(output), levels = rev(unique(rownames(output))))
+output$Group <- ifelse(output$t > 0, "Up", "Down")
+
+p <- ggplot(data = output, mapping = aes(x = t, y = Term, color = Group, fill = Group)) + 
+  geom_bar(stat = "identity") + 
+  scale_color_manual(values = c("#2F6AC9", "#D33B25")) + 
+  scale_fill_manual(values = c("#2F6AC9", "#D33B25")) + 
+  theme_classic() + 
+  xlab("t value of GSVA score, APA VS AAG")
+
+ggsave(p, file = "5E.go_barplot.pdf", width = 10, height = 5)
+
+rm(list = ls())
+library(tidyverse)
+library(caret)#用于机器学习
+library(DALEX)#用于解释结果
+library(pROC)
+expr = data.table::fread('input/Combined_Datasets_Matrix_3个数据集.csv') %>% as.data.frame()
+expr = tibble::column_to_rownames(expr,var = 'V1')
+hub_gene = openxlsx::read.xlsx('input/PA_DEGs与WGCNA与19 PCD基因交集情况（91个基因）.xlsx')%>% as.data.frame()
+# hub_gene = intersect(hub_gene$Cluster.WGCNA,hub_gene$Disease.WGCNA)
+class(hub_gene)
+# 确保 hub_gene 是向量
+hub_gene <- unlist(hub_gene)
+
+# 确保 expr 是数据框或矩阵
+if (is.list(expr)) {
+  expr <- as.data.frame(expr)
+}
+
+# 子集化、转置并转换为数据框
+expr_key = expr[hub_gene,] %>% 
+  t() %>% 
+  as.data.frame()
+group = read.csv('input/Combined_Datasets_Group_3个数据集.csv',header = T)
+expr_key = expr_key[group$ID,]
+table(expr_key)
+####构建训练集数据和测试集数据####
+expr_key$group = ifelse( #加一列分组
+  group$group == 'AAG',
+  '0', #正常组用0表示
+  '1' #疾病组用1表示
+)
+write.csv(expr_key,'expr_key.csv')
+
+set.seed(2024) #种子
+index = createDataPartition( #创建数据分区
+  expr_key$group,
+  p = 0.7, #80%的数据作为训练集
+  list = F
+)
+data_train = expr_key[index,] #训练集
+data_test = expr_key[-index,] #测试集
+
+####构建模型####
+tr_control = trainControl( #创建模型训练配置对象
+  method = 'repeatedcv', #使用重复交叉验证的方法
+  repeats = 5 #五折交叉验证
+)
+model_svm = train( #使用SVM方法训练模型
+  group ~ .,
+  data = data_train,
+  method = 'svmRadial', #训练方法
+  prob.model = T, #需要保存建模时的概率模型
+  tuneLength = 1, #只对参数进行一次调优
+  trControl = tr_control #模型训练配置对象
+)
+model_rf = train( #使用RF方法训练模型
+  group ~ .,
+  data = data_train,
+  method = 'rf', #训练方法
+  ntree = 100, #设置森林中树的数量为100
+  prob.model = T, #需要保存建模时的概率模型
+  tuneLength = 1, #只对参数进行一次调优
+  trControl = tr_control #模型训练配置对象
+)
+model_xgb = train( #使用XGB方法训练模型
+  group ~ .,
+  data = data_train,
+  method = 'xgbTree', #训练方法
+  tuneLength = 1, #只对参数进行一次调优
+  trControl = tr_control #模型训练配置对象
+)
+model_glm = train( #使用GLM方法训练模型
+  group ~ .,
+  data = data_train,
+  method = 'glm', #训练方法
+  family = 'binomial', #使用二分类变量模型
+  tuneLength = 1, #只对参数进行一次调优
+  trControl = tr_control #模型训练配置对象
+)
+
+#####对算法模型进行验证分析#####
+explainer_svm = DALEX::explain( #对SVM模型进行解释分析
+  model_svm,
+  label = 'SVM',
+  data = data_test, #data_test为验证集
+  y = data_test$group %>% as.numeric(), #分组（即实际观测值）
+  predict_function = function(object,newdata) predict(object,newdata,type = 'prob')[,2] #对测试集进行预测，并返回预测值
+)
+explainer_rf = DALEX::explain( #对RF模型进行解释分析
+  model_rf,
+  label = 'RF',
+  data = data_test,
+  y = data_test$group %>% as.numeric(), #分组（即实际观测值）
+  predict_function = function(object,newdata) predict(object,newdata,type = 'prob')[,2] #对测试集进行预测，并返回预测值
+)
+explainer_xgb = DALEX::explain( #对XGB模型进行解释分析
+  model_xgb,
+  label = 'XGB',
+  data = data_test,
+  y = data_test$group %>% as.numeric(), #分组（即实际观测值）
+  predict_function = function(object,newdata) predict(object,newdata,type = 'prob')[,2] #对测试集进行预测，并返回预测值
+)
+explainer_glm = DALEX::explain( #对GLM模型进行解释分析
+  model_glm,
+  label = 'GLM',
+  data = data_test,
+  y = data_test$group %>% as.numeric(), #分组（即实际观测值）
+  predict_function = function(object,newdata) predict(object,newdata,type = 'prob')[,2] #对测试集进行预测，并返回预测值
+)
+
+#####计算残差#####
+mp_svm = model_performance(explainer_svm) #计算SVM模型的残差
+mp_rf = model_performance(explainer_rf) #计算RF模型的残差
+mp_xgb = model_performance(explainer_xgb) #计算XGB模型的残差
+mp_glm = model_performance(explainer_glm) #计算GLM模型的残差
+
+#####残差图#####
+pdf(width = 8,height = 8,file = "8B.pdf")
+plot(
+  mp_svm,
+  mp_rf,
+  mp_xgb,
+  mp_glm
+)
+dev.off()
+pdf(width = 8,height = 8,file = "8C.pdf")
+plot(
+  mp_svm,
+  mp_rf,
+  mp_xgb,
+  mp_glm,
+  geom = 'boxplot'
+)
+dev.off()
+#####ROC#####
+roc_data = data.frame( #ROC数据
+  group = data_test$group, #分组（即实际观测值）
+  SVM = predict( #SVM模型的预测值
+    model_svm,
+    data_test,
+    type = 'prob'
+  )$'1',
+  RF = predict( #RF模型的预测值
+    model_rf,
+    data_test,
+    type = 'prob'
+  )$'1',
+  XGB = predict( #XGB模型的预测值
+    model_xgb,
+    data_test,
+    type = 'prob'
+  )$'1',
+  GLM = predict( #GLM模型的预测值
+    model_glm,
+    data_test,
+    type = 'prob'
+  )$'1'
+)
+roc_res = roc( #ROC分析
+  group ~ .,
+  roc_data,
+  auc = T,
+  ci = T
+)
+label = '' #ROC曲线标签
+for(i in 1:length(colnames(roc_data)[-1])){ #遍历每一个模型
+  label = paste0( #加上AUC值
+    label,
+    colnames(roc_data)[i + 1],
+    ': ',
+    'AUC = ',
+    sprintf('%0.3f',roc_res[[i]]$auc),
+    '\n' #换行
+  )
+  rm(i) #移除中间变量
+}
+pdf(width = 8,height = 8,file = "8D.pdf")
+ggroc( #ROC曲线
+  roc_res,
+  legacy.axes = T #坐标轴格式更改（把Specificities改成1-Specificities）
+) +
+  geom_abline( #添加对角线
+    slope = 1, #斜率
+    intercept = 0, #截距
+    color = 'grey', #颜色
+    lty = 'dashed' #线型为虚线
+  ) +
+  theme_bw() +
+  labs(
+    x = '1 - Specificities (FPR)', #x轴标签
+    y = 'Sensitivities (TPR)', #y轴标签
+    color = 'Model' #图例标签
+  ) +
+  annotate(
+    'text',
+    label = label,
+    x = 0.75, #位置
+    y = 0.1
+  ) +
+  coord_fixed() #固定xy轴比例
+dev.off()
+#####变量重要性分析#####
+vi_svm = variable_importance( #计算SVM模型各基因的重要性(importance)
+  explainer_svm,
+  loss_function = loss_root_mean_square #计算均方根
+)
+vi_rf = variable_importance( #计算RF模型各基因的重要性(importance)
+  explainer_rf,
+  loss_function = loss_root_mean_square #计算均方根
+)
+vi_xgb = variable_importance( #计算XGB模型各基因的重要性(importance)
+  explainer_xgb,
+  loss_function = loss_root_mean_square #计算均方根
+)
+vi_glm = variable_importance( #计算GLM模型各基因的重要性(importance)
+  explainer_glm,
+  loss_function = loss_root_mean_square #计算均方根
+)
+pdf(width = 6,height = 16,file = "8E_10.pdf")
+plot( #展示各模型前10个基因
+  vi_svm,
+  vi_rf,
+  vi_xgb,
+  vi_glm,
+  max_vars = 10
+)
+
+dev.off()
+
+top_svm = vi_svm %>% 
+  filter(
+    ! variable %in% c('_baseline_','_full_model_','group')
+  ) %>% 
+  group_by(variable) %>% 
+  summarise(
+    m = median(dropout_loss)
+  ) %>% 
+  arrange(desc(m))
+top_svm10 = top_svm$variable[1:10]
+write.csv(top_svm10,'top10_svm.csv',row.names = F)
+
+top_rf = vi_rf %>% 
+  filter(
+    ! variable %in% c('_baseline_','_full_model_','group')
+  ) %>% 
+  group_by(variable) %>% 
+  summarise(
+    m = median(dropout_loss)
+  ) %>% 
+  arrange(desc(m))
+top_rf10 = top_rf$variable[1:10]
+write.csv(top_rf10,'top10_rf.csv',row.names = F)
+
+top_xgb = vi_xgb %>% 
+  filter(
+    ! variable %in% c('_baseline_','_full_model_','group')
+  ) %>% 
+  group_by(variable) %>% 
+  summarise(
+    m = median(dropout_loss)
+  ) %>% 
+  arrange(desc(m))
+top_xgb10 = top_xgb$variable[1:10]
+write.csv(top_xgb10,'top10_xgb.csv',row.names = F)
+
+top_glm = vi_glm %>% 
+  filter(
+    ! variable %in% c('_baseline_','_full_model_','group')
+  ) %>% 
+  group_by(variable) %>% 
+  summarise(
+    m = median(dropout_loss)
+  ) %>% 
+  arrange(desc(m))
+top_glm10 = top_glm$variable[1:10]
+write.csv(top_glm10,'top10_glm.csv',row.names = F)
+intersect_gene1 = reduce(
+  list(
+    top_svm,
+    top_rf,
+    top_xgb,
+  ),
+  intersect
+)
+write.csv(intersect_gene1,'intersect_gene_svm_rf_xgb.csv',row.names = F)
+
+dev.off()
+svm <- write.csv(vi_svm,'vi_svm.csv')
+rf <- write.csv(vi_rf,'vi_rf.csv')
+xgb <- write.csv(vi_xgb,'vi_xgb.csv')
+glm <- write.csv(vi_glm,'vi_glm.csv')
+
+
+
